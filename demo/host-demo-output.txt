@@ -1,22 +1,23 @@
 $ make host-demo
 cc -O2 -Wall -Wextra -std=c11 -o qnx_deadline_guard target/qnx_deadline_guard.c -pthread
-./qnx_deadline_guard --tasks 3 --period-ms 50 --duration-s 10 \
-	--work-us 500 --overrun-every 25 --log demo/deadline_log.jsonl
+./qnx_deadline_guard --tasks 3 --period-ms 50 --deadline-ms 10 --duration-s 10 \
+	--work-us 4000 --overrun-every 25 \
+	--stall-task 0 --stall-period 101 --stall-ms 200 --log demo/deadline_log.jsonl
 QXGuard target v1.0.0 — POSIX host build (same source builds for QNX 8.0 with qcc; see target/Makefile.qnx)
-tasks=3 period=50 ms deadline=50 ms duration=10 s work=500 us overrun-every=25 log=demo/deadline_log.jsonl
+tasks=3 period=50 ms deadline=10 ms duration=10 s work=4000 us overrun-every=25 log=demo/deadline_log.jsonl
 
 task   periods   misses   max-latency-us max-exec-us  watchdog-trips
-0      199       0        3717           2000         0
-1      199       0        1836           2000         0
-2      199       0        2406           2000         1
-TOTAL periods=597 misses=0 (0.00%) watchdog-trips=1
+0      195       8        3204           204072       2
+1      199       7        5442           16000        0
+2      199       7        4251           16000        0
+TOTAL periods=593 misses=22 (3.71%) watchdog-trips=2
 Log written to demo/deadline_log.jsonl — analyze it with: python3 host/qxguard.py analyze demo/deadline_log.jsonl
 python3 host/qxguard.py analyze demo/deadline_log.jsonl \
 	--html demo/report.html --json demo/stats.json \
 	--max-miss-rate 0.05 --max-p99-latency-us 60000 || \
 	echo "note: verdict FAIL on this host — the monitor caught real scheduling delays (see README 'What the numbers mean')"
 QXGuard report — demo/deadline_log.jsonl (platform: posix-host)
-periods=597 misses=0 miss_rate=0.00% latency p50=84us p95=448us p99=1567us max=3717us watchdog_trips=1
+periods=593 misses=22 miss_rate=3.71% latency p50=75us p95=450us p99=2887us max=5442us injected_overruns=21 watchdog_trips=2
 VERDICT: PASS
 stats JSON: demo/stats.json
 HTML report: demo/report.html

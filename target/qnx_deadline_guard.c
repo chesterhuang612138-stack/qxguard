@@ -19,16 +19,17 @@
  *
  * QNX 8.0 specifics (compiled with qcc / QNX SDP 8.0)
  * -----------------------------------------------------
- * - Workers request SCHED_FIFO at a real-time priority, the scheduling
- *   class QNX guarantees for deterministic tasks. (On a non-privileged
- *   Linux host the request fails with EPERM and we fall back to normal
- *   scheduling with a warning — the measurements still work.)
+ * - With `--fifo`, workers request SCHED_FIFO at a real-time priority,
+ *   the scheduling class QNX guarantees for deterministic tasks. (On a
+ *   non-privileged Linux host the request fails with EPERM and we fall
+ *   back to normal scheduling with a warning — the measurements still
+ *   work, and the log shows the higher jitter honestly.)
  * - High-resolution timestamps come from ClockCycles() on QNX
  *   (sys/neutrino.h), converted with SYSPAGE_ENTRY(qtime)->cycles_per_sec.
- * - The watchdog uses a QNX channel + pulse timer (ChannelCreate /
- *   TimerCreate with SIGEV_PULSE) on QNX, and a plain monitor thread
- *   with clock_nanosleep() on other POSIX hosts. Both paths share the
- *   same heartbeat table and the same JSONL log format.
+ * - The watchdog is a portable monitor thread over a shared heartbeat
+ *   table, so it behaves identically on QNX and on the host. The native
+ *   QNX form of the same design (pulse timer on a channel) is documented
+ *   in qnx/README_QNX.md; it is not what this binary runs.
  * - A QNX buildfile (qnx/buildfile) and qcc makefile
  *   (target/Makefile.qnx) are provided so the same source builds for
  *   a QNX 8.0 target (QEMU or Raspberry Pi 5).
@@ -43,6 +44,10 @@
  *   qnx_deadline_guard [--tasks N] [--period-ms M] [--deadline-ms M]
  *                      [--duration-s S] [--work-us U]
  *                      [--overrun-every K] [--log FILE] [--fifo]
+ *                      [--stall-task N --stall-period P --stall-ms M]
+ * The stall options simulate one hung task (it sleeps instead of
+ * completing a period) so the watchdog trip can be demonstrated on
+ * demand instead of waited for.
  *
  * License: MIT. Author: Chester Huang (chesterhuang612138-stack).
  */
@@ -54,6 +59,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -83,12 +89,16 @@ typedef struct {
     long work_us;         /* simulated work per period */
     long overrun_every;   /* every Kth period does 4x work (0 = never) */
     int use_fifo;         /* request SCHED_FIFO */
+    int stall_task;       /* task that stalls once (-1 = none) */
+    long stall_period;    /* period number at which it stalls */
+    long stall_ms;        /* how long the stall lasts */
     const char *log_path; /* JSONL log file */
 } config_t;
 
 static config_t g_cfg = {
     .tasks = 3, .period_ms = 20, .deadline_ms = 0, .duration_s = 10,
     .work_us = 2000, .overrun_every = 25, .use_fifo = 0,
+    .stall_task = -1, .stall_period = 0, .stall_ms = 0,
     .log_path = "deadline_log.jsonl",
 };
 
@@ -189,6 +199,19 @@ static void *worker_main(void *arg)
         /* Simulated deterministic workload. Every Kth period overruns
          * on purpose so the monitor has a real deadline miss to catch. */
         period_no++;
+        int stalled = (id == g_cfg.stall_task &&
+                       period_no == g_cfg.stall_period &&
+                       g_cfg.stall_ms > 0);
+        if (stalled) {
+            /* Simulate a hung task: no heartbeat until we wake, so the
+             * watchdog must trip. This is the failure the safe-state
+             * trigger exists for. */
+            struct timespec stall = {
+                .tv_sec = (time_t)(g_cfg.stall_ms / 1000),
+                .tv_nsec = (long)(g_cfg.stall_ms % 1000) * 1000000L,
+            };
+            nanosleep(&stall, NULL);
+        }
         long work = g_cfg.work_us;
         int injected = (g_cfg.overrun_every > 0 &&
                         (period_no % g_cfg.overrun_every) == 0);
@@ -222,19 +245,21 @@ static void *worker_main(void *arg)
         snprintf(buf, sizeof buf,
                  "{\"event\":\"period\",\"task\":%d,\"period\":%ld,"
                  "\"start_latency_us\":%ld,\"exec_us\":%ld,"
-                 "\"deadline_us\":%ld,\"missed\":%s,\"injected_overrun\":%s,"
+                 "\"deadline_us\":%ld,\"missed\":%s,\"injected_overrun\":%s,\"stalled\":%s,"
                  "\"cycles\":%" PRIu64 ",\"cycles_per_sec\":%.0f}",
                  id, period_no, latency_us, exec_us, deadline_us,
                  missed ? "true" : "false",
-                 injected ? "true" : "false", cycles, cycles_per_sec());
+                 injected ? "true" : "false",
+                 stalled ? "true" : "false", cycles, cycles_per_sec());
 #else
         snprintf(buf, sizeof buf,
                  "{\"event\":\"period\",\"task\":%d,\"period\":%ld,"
                  "\"start_latency_us\":%ld,\"exec_us\":%ld,"
-                 "\"deadline_us\":%ld,\"missed\":%s,\"injected_overrun\":%s}",
+                 "\"deadline_us\":%ld,\"missed\":%s,\"injected_overrun\":%s,\"stalled\":%s}",
                  id, period_no, latency_us, exec_us, deadline_us,
                  missed ? "true" : "false",
-                 injected ? "true" : "false");
+                 injected ? "true" : "false",
+                 stalled ? "true" : "false");
 #endif
         log_line(buf);
 
@@ -261,8 +286,10 @@ static void *watchdog_main(void *arg)
     (void)arg;
     const int64_t timeout_ns = (int64_t)g_cfg.period_ms * 2 * 1000000LL;
     while (!atomic_load(&g_stop)) {
-        struct timespec ts = { .tv_sec = 0,
-                               .tv_nsec = (long)(g_cfg.period_ms * 1000000LL) };
+        struct timespec ts = {
+            .tv_sec = (time_t)(g_cfg.period_ms / 1000),
+            .tv_nsec = (long)(g_cfg.period_ms % 1000) * 1000000L,
+        };
         nanosleep(&ts, NULL);
         int64_t now = now_ns();
         for (int i = 0; i < g_cfg.tasks; i++) {
@@ -305,6 +332,9 @@ static void usage(const char *prog)
             "  --overrun-every K  every Kth period does 4x work (default 25, 0=off)\n"
             "  --log FILE         JSONL log path (default deadline_log.jsonl)\n"
             "  --fifo             request SCHED_FIFO real-time scheduling\n"
+            "  --stall-task N     task that stalls once (watchdog demo)\n"
+            "  --stall-period P   period at which it stalls\n"
+            "  --stall-ms M       stall length in ms\n"
             "  --help             this help\n",
             VERSION, prog, MAX_TASKS);
 }
@@ -318,34 +348,81 @@ static const struct option k_opts[] = {
     { "overrun-every", required_argument, NULL, 'o' },
     { "log", required_argument, NULL, 'l' },
     { "fifo", no_argument, NULL, 'f' },
+    { "stall-task", required_argument, NULL, 'T' },
+    { "stall-period", required_argument, NULL, 'P' },
+    { "stall-ms", required_argument, NULL, 'S' },
     { "help", no_argument, NULL, 'h' },
     { NULL, 0, NULL, 0 },
 };
 
+/* Parse a whole-string long; returns 0 on success. atoi()/atol() would
+ * silently turn "--period-ms abc" into 0 and run with wrong timing. */
+static int parse_long(const char *text, long *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0')
+        return -1;
+    *out = value;
+    return 0;
+}
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    atomic_store(&g_stop, 1);
+}
+
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt_long(argc, argv, "t:p:d:s:w:o:l:fh",
+    while ((opt = getopt_long(argc, argv, "t:p:d:s:w:o:l:fT:P:S:h",
                               k_opts, NULL)) != -1) {
+        long value;
         switch (opt) {
-        case 't': g_cfg.tasks = atoi(optarg); break;
-        case 'p': g_cfg.period_ms = atol(optarg); break;
-        case 'd': g_cfg.deadline_ms = atol(optarg); break;
-        case 's': g_cfg.duration_s = atol(optarg); break;
-        case 'w': g_cfg.work_us = atol(optarg); break;
-        case 'o': g_cfg.overrun_every = atol(optarg); break;
         case 'l': g_cfg.log_path = optarg; break;
         case 'f': g_cfg.use_fifo = 1; break;
         case 'h': usage(argv[0]); return 0;
+        case 't': case 'p': case 'd': case 's': case 'w': case 'o':
+        case 'T': case 'P': case 'S':
+            if (parse_long(optarg, &value) != 0) {
+                fprintf(stderr, "error: invalid number '%s'\n", optarg);
+                usage(argv[0]);
+                return 2;
+            }
+            switch (opt) {
+            case 't': g_cfg.tasks = (int)value; break;
+            case 'p': g_cfg.period_ms = value; break;
+            case 'd': g_cfg.deadline_ms = value; break;
+            case 's': g_cfg.duration_s = value; break;
+            case 'w': g_cfg.work_us = value; break;
+            case 'o': g_cfg.overrun_every = value; break;
+            case 'T': g_cfg.stall_task = (int)value; break;
+            case 'P': g_cfg.stall_period = value; break;
+            case 'S': g_cfg.stall_ms = value; break;
+            }
+            break;
         default: usage(argv[0]); return 2;
         }
     }
     if (g_cfg.tasks < 1 || g_cfg.tasks > MAX_TASKS ||
-        g_cfg.period_ms < 1 || g_cfg.duration_s < 1 || g_cfg.work_us < 0) {
+        g_cfg.period_ms < 1 || g_cfg.period_ms > 10000 ||
+        g_cfg.deadline_ms < 0 || g_cfg.deadline_ms > 10000 ||
+        g_cfg.duration_s < 1 || g_cfg.duration_s > 3600 ||
+        g_cfg.work_us < 0 || g_cfg.work_us > 5000000 ||
+        g_cfg.overrun_every < 0 || g_cfg.overrun_every > 100000 ||
+        g_cfg.stall_task < -1 || g_cfg.stall_task >= g_cfg.tasks ||
+        g_cfg.stall_period < 0 || g_cfg.stall_ms < 0 ||
+        g_cfg.stall_ms > 60000 ||
+        (g_cfg.stall_ms > 0 &&
+         (g_cfg.stall_task < 0 || g_cfg.stall_period < 1))) {
         fprintf(stderr, "error: invalid arguments\n");
         usage(argv[0]);
         return 2;
     }
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
     if (g_cfg.deadline_ms <= 0)
         g_cfg.deadline_ms = g_cfg.period_ms;
     if (g_cfg.deadline_ms > g_cfg.period_ms)
@@ -414,7 +491,11 @@ int main(int argc, char **argv)
         wargs[i].id = i;
         wargs[i].period_ns = (int64_t)g_cfg.period_ms * 1000000LL;
         wargs[i].deadline_us = g_cfg.deadline_ms * 1000;
-        atomic_store(&g_state[i].last_heartbeat_ns, now_ns());
+        /* Heartbeat starts at the first scheduled release (+100 ms, see
+         * worker_main), not at thread creation — otherwise the watchdog
+         * trips spuriously before the first period has even run. */
+        atomic_store(&g_state[i].last_heartbeat_ns,
+                     now_ns() + 100 * 1000000LL);
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         if (g_cfg.use_fifo) {
@@ -441,6 +522,10 @@ int main(int argc, char **argv)
         if (rc != 0) {
             fprintf(stderr, "error: cannot create worker %d: %s\n", i,
                     strerror(rc));
+            atomic_store(&g_stop, 1);
+            for (int j = 0; j < i; j++)
+                pthread_join(workers[j], NULL);
+            fclose(g_log);
             return 1;
         }
         pthread_attr_destroy(&attr);
@@ -450,10 +535,16 @@ int main(int argc, char **argv)
     if (pthread_create(&watchdog, NULL, watchdog_main, NULL) != 0) {
         fprintf(stderr, "error: cannot create watchdog: %s\n",
                 strerror(errno));
+        atomic_store(&g_stop, 1);
+        for (int i = 0; i < g_cfg.tasks; i++)
+            pthread_join(workers[i], NULL);
+        fclose(g_log);
         return 1;
     }
 
-    sleep((unsigned)g_cfg.duration_s);
+    for (long elapsed = 0; elapsed < g_cfg.duration_s &&
+         !atomic_load(&g_stop); elapsed++)
+        sleep(1);
     atomic_store(&g_stop, 1);
     for (int i = 0; i < g_cfg.tasks; i++)
         pthread_join(workers[i], NULL);

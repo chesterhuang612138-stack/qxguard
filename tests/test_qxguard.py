@@ -63,6 +63,21 @@ class TestParseLog(unittest.TestCase):
             with self.assertRaises(ValueError):
                 qxguard.parse_log(str(p))
 
+    def test_non_object_record_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.jsonl"
+            p.write_text("[1, 2, 3]\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                qxguard.parse_log(str(p))
+
+    def test_wrong_field_types_rejected(self):
+        rec = period(0, 1, lat="fast", exe=2000)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.jsonl"
+            write_log(p, [rec])
+            with self.assertRaises(ValueError):
+                qxguard.parse_log(str(p))
+
     def test_no_periods_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "empty.jsonl"
@@ -109,6 +124,19 @@ class TestCli(unittest.TestCase):
             r = self.run_qxguard("analyze", log, "--max-miss-rate", "0.001")
             self.assertEqual(r.returncode, 1)
             self.assertIn("VERDICT: FAIL", r.stdout)
+
+    def test_simulate_rejects_bad_args(self):
+        r = self.run_qxguard("simulate", "--out", "/tmp/x.jsonl",
+                             "--tasks", "0")
+        self.assertEqual(r.returncode, 2)
+        r = self.run_qxguard("simulate", "--out", "/tmp/x.jsonl",
+                             "--miss-rate", "1.5")
+        self.assertEqual(r.returncode, 2)
+
+    def test_check_qnx_no_absolute_repo_path(self):
+        r = self.run_qxguard("check-qnx")
+        self.assertNotIn(str(REPO), r.stdout)
+        self.assertIn("target/Makefile.qnx present", r.stdout)
 
     def test_html_report_written(self):
         with tempfile.TemporaryDirectory() as td:

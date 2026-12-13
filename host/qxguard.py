@@ -70,6 +70,9 @@ def parse_log(path):
                 rec = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise ValueError(f"{path}:{lineno}: invalid JSON: {exc}") from exc
+            if not isinstance(rec, dict):
+                raise ValueError(
+                    f"{path}:{lineno}: record is not a JSON object")
             event = rec.get("event")
             if event == "start":
                 header = rec
@@ -79,6 +82,24 @@ def parse_log(path):
                     if key not in rec:
                         raise ValueError(
                             f"{path}:{lineno}: period record missing {key!r}")
+                # Type-check now so a malformed log fails with a clear
+                # message instead of a TypeError deep in the statistics.
+                for key in ("task", "start_latency_us", "exec_us",
+                            "deadline_us"):
+                    value = rec[key]
+                    if isinstance(value, bool) or \
+                            not isinstance(value, (int, float)):
+                        raise ValueError(
+                            f"{path}:{lineno}: {key!r} must be a number, "
+                            f"got {value!r}")
+                if rec["task"] < 0 or rec["start_latency_us"] < 0 or \
+                        rec["exec_us"] < 0 or rec["deadline_us"] <= 0:
+                    raise ValueError(
+                        f"{path}:{lineno}: negative task/latency/exec or "
+                        "non-positive deadline")
+                if not isinstance(rec["missed"], bool):
+                    raise ValueError(
+                        f"{path}:{lineno}: 'missed' must be true/false")
                 periods.append(rec)
             elif event == "watchdog":
                 watchdogs.append(rec)
@@ -133,6 +154,7 @@ def task_stats(periods):
                 1 for r in recs if r.get("injected_overrun")),
         }
     all_lat = sorted(r["start_latency_us"] for r in periods)
+    all_exe = sorted(r["exec_us"] for r in periods)
     all_misses = sum(1 for r in periods if r["missed"])
     out["overall"] = {
         "periods": len(periods),
@@ -145,6 +167,16 @@ def task_stats(periods):
             "max": all_lat[-1],
             "mean": round(statistics.fmean(all_lat), 1),
         },
+        "exec_us": {
+            "p50": percentile(all_exe, 50),
+            "p95": percentile(all_exe, 95),
+            "p99": percentile(all_exe, 99),
+            "max": all_exe[-1],
+            "mean": round(statistics.fmean(all_exe), 1),
+        },
+        "injected_overruns": sum(
+            1 for r in periods if r.get("injected_overrun")),
+        "stalls": sum(1 for r in periods if r.get("stalled")),
     }
     return out
 
@@ -168,7 +200,8 @@ def verdict(stats, max_miss_rate, max_p99_latency_us):
 # HTML report (self-contained, no JS, no external assets)
 # ---------------------------------------------------------------------
 
-def render_html(header, stats, watchdogs, passed, reasons, log_name):
+def render_html(header, stats, watchdogs, passed, reasons, log_name,
+                thresholds=None):
     def row(task_id, s):
         lat, exe = s["latency_us"], s["exec_us"]
         return (
@@ -176,7 +209,8 @@ def render_html(header, stats, watchdogs, passed, reasons, log_name):
             f"<td>{s['misses']}</td><td>{s['miss_rate']:.2%}</td>"
             f"<td>{lat['p50']}</td><td>{lat['p95']}</td>"
             f"<td>{lat['p99']}</td><td>{lat['max']}</td>"
-            f"<td>{exe['p95']}</td><td>{exe['max']}</td></tr>"
+            f"<td>{exe['p95']}</td><td>{exe['max']}</td>"
+            f"<td>{s.get('injected_overruns', 0)}</td></tr>"
         )
 
     task_rows = "".join(
@@ -186,30 +220,58 @@ def render_html(header, stats, watchdogs, passed, reasons, log_name):
     verdict_html = (
         '<p class="pass">PASS — all thresholds met</p>' if passed else
         '<p class="fail">FAIL — ' + html.escape("; ".join(reasons)) + "</p>")
+    if thresholds:
+        verdict_html += (
+            f"<p class=\"meta\">Gate: miss rate &le; "
+            f"{thresholds[0]:.2%} and p99 start latency &le; "
+            f"{thresholds[1]} µs (exit code 0 = pass, 1 = fail).</p>")
     wd = (f"<p>Watchdog trips: {len(watchdogs)} "
           f"(silent-task safe-state triggers).</p>" if watchdogs else
           "<p>Watchdog trips: 0.</p>")
+    cards = "".join(
+        f'<div class="card"><div class="num">{value}</div>'
+        f'<div class="label">{label}</div></div>'
+        for value, label in [
+            (overall["periods"], "periods measured"),
+            (overall["misses"], "deadline misses caught"),
+            (f"{overall['miss_rate']:.2%}", "miss rate"),
+            (f"{overall['latency_us']['p99']} µs", "p99 start latency"),
+            (len(watchdogs), "watchdog trips"),
+        ])
+    host_note = ""
+    if header.get("platform") == "posix-host":
+        host_note = ("<p>This log came from the Linux/macOS host build, so "
+                     "the jitter numbers measure that host, not QNX. The "
+                     "same source builds for QNX 8.0 with qcc "
+                     "(ClockCycles timestamps, --fifo SCHED_FIFO); see "
+                     "qnx/README_QNX.md.</p>")
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>QXGuard deadline report — {html.escape(log_name)}</title>
 <style>
-body{{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;
+body{{font-family:system-ui,sans-serif;max-width:960px;margin:2em auto;
 padding:0 1em;color:#1a1a1a}}table{{border-collapse:collapse;width:100%}}
 th,td{{border:1px solid #bbb;padding:.35em .6em;text-align:right}}
-th:first-child,td:first-child{{text-align:left}}
-.pass{{color:#0a7a0a;font-weight:700}}.fail{{color:#b00020;font-weight:700}}
-code{{background:#f0f0f0;padding:0 .3em}}
+th{{background:#e8eef7}}th:first-child,td:first-child{{text-align:left}}
+.pass{{color:#0a7a0a;font-weight:700;font-size:1.3em}}
+.fail{{color:#b00020;font-weight:700;font-size:1.3em}}
+code{{background:#f0f0f0;padding:0 .3em}}.meta{{color:#444}}
+.cards{{display:flex;gap:.6em;flex-wrap:wrap;margin:1em 0}}
+.card{{border:1px solid #bbb;border-radius:.5em;padding:.6em 1em;
+min-width:8em;text-align:center}}
+.num{{font-size:1.5em;font-weight:700}}.label{{color:#444;font-size:.85em}}
 </style></head><body>
 <h1>QXGuard — real-time deadline report</h1>
 <p>Log: <code>{html.escape(log_name)}</code> &nbsp;·&nbsp;
 Platform: <code>{platform}</code> &nbsp;·&nbsp;
 QNX target: 8.0 &nbsp;·&nbsp; qxguard {VERSION}</p>
 {verdict_html}
+<div class="cards">{cards}</div>
 {wd}
 <table><thead><tr><th>task</th><th>periods</th><th>misses</th>
 <th>miss rate</th><th>lat p50 µs</th><th>lat p95 µs</th>
 <th>lat p99 µs</th><th>lat max µs</th><th>exec p95 µs</th>
-<th>exec max µs</th></tr></thead><tbody>
+<th>exec max µs</th><th>injected overruns</th></tr></thead><tbody>
 {task_rows}
 <tr><td><b>overall</b></td><td>{overall['periods']}</td>
 <td>{overall['misses']}</td><td>{overall['miss_rate']:.2%}</td>
@@ -217,13 +279,17 @@ QNX target: 8.0 &nbsp;·&nbsp; qxguard {VERSION}</p>
 <td>{overall['latency_us']['p95']}</td>
 <td>{overall['latency_us']['p99']}</td>
 <td>{overall['latency_us']['max']}</td>
-<td colspan="2">—</td></tr>
+<td>{overall['exec_us']['p95']}</td>
+<td>{overall['exec_us']['max']}</td>
+<td>{overall.get('injected_overruns', 0)}</td></tr>
 </tbody></table>
 <p>Start latency = actual wake time vs. scheduled release.
-Deadline = period (default) — a period counts as missed when
-latency + execution exceeds it. Injected overruns (every Nth period,
-4× work) are deliberate: they prove the monitor actually catches
-misses instead of reporting a suspiciously perfect zero.</p>
+A period counts as missed when latency + execution exceeds its
+deadline. Injected overruns (every Nth period, 4× work) and the
+optional one-shot stall are deliberate faults: they prove the monitor
+actually catches misses and trips the watchdog instead of reporting a
+suspiciously perfect zero.</p>
+{host_note}
 <p>Generated by <code>qxguard.py analyze</code> ·
 <a href="https://qnx.devpost.com/">QNX Global Hackathon 2026</a></p>
 </body></html>
@@ -235,6 +301,9 @@ misses instead of reporting a suspiciously perfect zero.</p>
 # ---------------------------------------------------------------------
 
 def cmd_analyze(args):
+    if args.max_miss_rate < 0 or args.max_p99_latency_us < 0:
+        print("error: thresholds must be >= 0", file=sys.stderr)
+        return 2
     try:
         header, periods, watchdogs = parse_log(args.log)
     except (OSError, ValueError) as exc:
@@ -252,25 +321,41 @@ def cmd_analyze(args):
           f"p95={overall['latency_us']['p95']}us "
           f"p99={overall['latency_us']['p99']}us "
           f"max={overall['latency_us']['max']}us "
+          f"injected_overruns={overall.get('injected_overruns', 0)} "
           f"watchdog_trips={len(watchdogs)}")
     print("VERDICT:", "PASS" if passed else
           "FAIL — " + "; ".join(reasons))
-    if args.json:
-        payload = {"header": header, "stats": stats,
-                   "watchdog_trips": len(watchdogs),
-                   "passed": passed, "reasons": reasons}
-        Path(args.json).write_text(json.dumps(payload, indent=2) + "\n",
-                                   encoding="utf-8")
-        print(f"stats JSON: {args.json}")
-    if args.html:
-        Path(args.html).write_text(
-            render_html(header, stats, watchdogs, passed, reasons, args.log),
-            encoding="utf-8")
-        print(f"HTML report: {args.html}")
+    try:
+        if args.json:
+            payload = {"header": header, "stats": stats,
+                       "watchdog_trips": len(watchdogs),
+                       "passed": passed, "reasons": reasons,
+                       "thresholds": {
+                           "max_miss_rate": args.max_miss_rate,
+                           "max_p99_latency_us": args.max_p99_latency_us}}
+            Path(args.json).write_text(json.dumps(payload, indent=2) + "\n",
+                                       encoding="utf-8")
+            print(f"stats JSON: {args.json}")
+        if args.html:
+            Path(args.html).write_text(
+                render_html(header, stats, watchdogs, passed, reasons,
+                            args.log,
+                            thresholds=(args.max_miss_rate,
+                                        args.max_p99_latency_us)),
+                encoding="utf-8")
+            print(f"HTML report: {args.html}")
+    except OSError as exc:
+        print(f"error: cannot write output: {exc}", file=sys.stderr)
+        return 2
     return 0 if passed else 1
 
 
 def cmd_simulate(args):
+    if args.tasks < 1 or args.periods < 1 or \
+            not 0.0 <= args.miss_rate <= 1.0:
+        print("error: --tasks/--periods must be >= 1 and --miss-rate "
+              "must be within [0, 1]", file=sys.stderr)
+        return 2
     rng = random.Random(args.seed)
     period_ms = 20
     lines = [{"event": "start", "version": VERSION, "tasks": args.tasks,
@@ -287,8 +372,12 @@ def cmd_simulate(args):
                 "start_latency_us": lat, "exec_us": exe,
                 "deadline_us": period_ms * 1000, "missed": missed,
                 "injected_overrun": injected})
-    Path(args.out).write_text(
-        "".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    try:
+        Path(args.out).write_text(
+            "".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+    except OSError as exc:
+        print(f"error: cannot write {args.out}: {exc}", file=sys.stderr)
+        return 2
     print(f"wrote {len(lines) - 1} period records to {args.out}")
     return 0
 
@@ -301,11 +390,29 @@ def cmd_check_qnx(_args):
     for var in ("QNX_TARGET", "QNX_HOST"):
         val = os.environ.get(var)
         checks.append((f"${var} set", bool(val), val or "not set"))
+    # Repo files are reported by relative path only — an absolute path
+    # leaks the developer's home directory into screenshots and logs.
     repo = Path(__file__).resolve().parent.parent
     for rel in ("target/Makefile.qnx", "qnx/buildfile",
-                "target/qnx_deadline_guard.c"):
-        p = repo / rel
-        checks.append((f"{rel} present", p.exists(), str(p)))
+                "target/qnx_deadline_guard.c", "qnx/README_QNX.md"):
+        checks.append((f"{rel} present", (repo / rel).exists(),
+                       "in repo" if (repo / rel).exists() else "missing"))
+    # If the SDP env is sourced, verify it points at a real install:
+    # $QNX_HOST/usr/bin/qcc and the per-arch target directories the
+    # cross build needs. This catches a stale qnxsdp-env.sh.
+    qnx_host = os.environ.get("QNX_HOST")
+    if qnx_host:
+        qcc_in_host = Path(qnx_host) / "usr" / "bin" / "qcc"
+        checks.append(("$QNX_HOST/usr/bin/qcc present",
+                       qcc_in_host.exists(),
+                       "found" if qcc_in_host.exists() else "not found"))
+    qnx_target = os.environ.get("QNX_TARGET")
+    if qnx_target:
+        for arch in ("aarch64le", "x86_64"):
+            checks.append((f"$QNX_TARGET/{arch} present",
+                           (Path(qnx_target) / arch).is_dir(),
+                           "found" if (Path(qnx_target) / arch).is_dir()
+                           else "not found"))
     ok = True
     for name, passed, detail in checks:
         print(f"  [{'OK ' if passed else 'MISS'}] {name}: {detail}")

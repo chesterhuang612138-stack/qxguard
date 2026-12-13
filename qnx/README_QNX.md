@@ -22,7 +22,7 @@ QNX_ARCH=x86_64 make -f target/Makefile.qnx   # for QEMU x86_64
 
 This compiles the exact same `target/qnx_deadline_guard.c` that the
 Linux host demo builds with gcc. On QNX the `__QNX__` branch is active:
-timestamps come from `ClockCycles()`, workers request `SCHED_FIFO`,
+timestamps come from `ClockCycles()`, `--fifo` workers request `SCHED_FIFO`,
 and `ThreadCtl(_NTO_TCTL_IO)` is attempted.
 
 ## 3. Run on QEMU or Raspberry Pi 5
@@ -34,7 +34,7 @@ the image with the snippet in `qnx/buildfile`:
 
 ```sh
 # on the QNX target:
-./qnx_deadline_guard --tasks 3 --period-ms 20 --duration-s 30 \
+./qnx_deadline_guard --tasks 3 --period-ms 20 --duration-s 30 --fifo \
     --log /tmp/deadline_log.jsonl
 ```
 

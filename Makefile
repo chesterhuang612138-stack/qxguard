@@ -25,8 +25,13 @@ $(BIN): $(SRC)
 	$(CC) $(CFLAGS) -o $@ $(SRC) -pthread
 
 host-demo: host
-	./$(BIN) --tasks 3 --period-ms 50 --duration-s 10 \
-		--work-us 500 --overrun-every 25 --log $(LOG)
+	@# Deadline (10 ms) is tighter than the period (50 ms), as in a real
+	@# control loop: normal 4 ms work fits, the injected 4x overrun
+	@# (16 ms) does not, and one task stalls once so the watchdog trips.
+	@# The demo therefore shows real misses being caught, not a zero.
+	./$(BIN) --tasks 3 --period-ms 50 --deadline-ms 10 --duration-s 10 \
+		--work-us 4000 --overrun-every 25 \
+		--stall-task 0 --stall-period 101 --stall-ms 200 --log $(LOG)
 	@# The analyser's exit code is the CI gate (0 = pass). The demo
 	@# itself tolerates a FAIL on a loaded laptop — a FAIL here is
 	@# the tool working, not the demo breaking; see README.

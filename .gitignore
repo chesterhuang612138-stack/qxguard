@@ -1,6 +1,15 @@
 qnx_deadline_guard
+build-qnx/
 demo/deadline_log.jsonl
 demo/stats.json
+demo/sim.jsonl
+demo/sim.html
 __pycache__/
 *.pyc
 .DS_Store
+*.ifs
+# Submission pack / internal notes / video: uploaded to Devpost and
+# YouTube directly, not part of the public source repo.
+demo-video.mp4
+CHECKLIST.md
+SUBMISSION.md

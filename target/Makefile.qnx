@@ -17,6 +17,14 @@
 
 QNX_ARCH ?= aarch64le
 
+# Fail with instructions, not a bare "qcc: No such file", when the SDP
+# environment has not been sourced (the most common first-run mistake).
+ifneq ($(MAKECMDGOALS),clean)
+ifeq ($(shell command -v qcc 2>/dev/null),)
+$(error qcc not found in PATH. Install QNX SDP 8.0 (QNX Everywhere, free for non-commercial use), source qnxsdp-env.sh, then re-run: make -f target/Makefile.qnx  —  see qnx/README_QNX.md. No QNX install? The host demo needs none: make host-demo)
+endif
+endif
+
 QCC      ?= qcc
 CFLAGS   += -Vgcc_nto$(QNX_ARCH) -O2 -Wall -Wextra -std=c11
 LDFLAGS  += -Vgcc_nto$(QNX_ARCH)

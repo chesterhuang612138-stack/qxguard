@@ -7,7 +7,7 @@
 # running QNX target and run it directly.
 #
 # Build (after sourcing qnxsdp-env.sh):
-#   mkifs -v qnx/buildfile qnx/buildfile qnx-guard.ifs
+#   mkifs -v qnx/buildfile qnx-guard.ifs
 # Boot the image in QEMU (aarch64) or on a Raspberry Pi 5, then:
 #   qnx_deadline_guard --tasks 3 --period-ms 20 --duration-s 30 \
 #       --log /tmp/deadline_log.jsonl
@@ -15,7 +15,7 @@
 #   python3 host/qxguard.py analyze /tmp/deadline_log.jsonl \
 #       --html report.html
 
-[search=$(QNX_TARGET)/x86_64/lib:$(QNX_TARGET)/x86_64/usr/lib]
+[search=$(QNX_TARGET)/aarch64le/lib:$(QNX_TARGET)/aarch64le/usr/lib:build-qnx]
 [virtual=aarch64le,binary]
 [+script] .script = {
     # Start the standard QNX services the guard needs.
@@ -26,8 +26,8 @@
     [+session] ksh &
 }
 
-# The QXGuard target binary (built with target/Makefile.qnx).
-# mkifs picks it up from the current directory / search path:
+# The QXGuard target binary (built with target/Makefile.qnx into
+# build-qnx/; the [search=...] line above points mkifs at it):
 qnx_deadline_guard
 
 [type=link] /tmp = /dev/shmem
