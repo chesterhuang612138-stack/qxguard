@@ -1,0 +1,31 @@
+name: CI
+
+# Host-side verification on every push: the same C source that builds
+# for QNX 8.0 with qcc (target/Makefile.qnx) is built here with gcc
+# -Werror, unit-tested, and run end to end. The QNX cross build itself
+# needs QNX SDP 8.0, which is not available on GitHub-hosted runners;
+# qnx/README_QNX.md is the 15-minute path to verify it locally.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build target monitor (warnings are errors)
+        run: gcc -O2 -Wall -Wextra -Werror -std=c11 -o qnx_deadline_guard target/qnx_deadline_guard.c -pthread
+      - name: Unit tests + C smoke test
+        run: make test
+      - name: End-to-end demo (monitor -> analyser -> report)
+        run: make host-demo
+      - name: CI gate must also fail when thresholds are strict
+        run: |
+          if python3 host/qxguard.py analyze demo/deadline_log.jsonl --max-miss-rate 0.001; then
+            echo "expected FAIL verdict with a strict miss-rate gate" >&2
+            exit 1
+          fi
+      - name: check-qnx reports the missing SDP honestly
+        run: python3 host/qxguard.py check-qnx || true
