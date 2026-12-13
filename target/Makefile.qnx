@@ -1,0 +1,39 @@
+# QNX SDP 8.0 build for qnx_deadline_guard (target side of QXGuard).
+#
+# Run this on a machine with QNX SDP 8.0 installed (QNX Everywhere,
+# free for non-commercial use) after sourcing the SDP environment:
+#
+#   source ~/qnx800/qnxsdp-env.sh        # path depends on your install
+#   make -f target/Makefile.qnx          # builds qnx_deadline_guard
+#   # copy the binary to the target (QEMU or Raspberry Pi 5) and run:
+#   ./qnx_deadline_guard --tasks 3 --period-ms 20 --duration-s 10
+#
+# The same source also builds on a plain Linux/macOS host with gcc:
+#   make host   (see the top-level Makefile)
+#
+# Cross-compilation targets supported by QNX SDP 8.0:
+#   aarch64le (Raspberry Pi 5, QEMU) and x86_64 (QEMU).
+# Pick one by setting QNX_ARCH (default aarch64le).
+
+QNX_ARCH ?= aarch64le
+
+QCC      ?= qcc
+CFLAGS   += -Vgcc_nto$(QNX_ARCH) -O2 -Wall -Wextra -std=c11
+LDFLAGS  += -Vgcc_nto$(QNX_ARCH)
+
+SRC = target/qnx_deadline_guard.c
+# Deliberately NOT the repo-root `qnx_deadline_guard`: that name is the
+# Linux host build's output (top-level Makefile). A shared name would
+# let `make` mistake a host binary for a finished QNX binary.
+BIN = build-qnx/qnx_deadline_guard
+
+all: $(BIN)
+
+$(BIN): $(SRC)
+	@mkdir -p build-qnx
+	$(QCC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS)
+
+clean:
+	rm -rf build-qnx
+
+.PHONY: all clean

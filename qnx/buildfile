@@ -1,0 +1,34 @@
+# QNX 8.0 system buildfile snippet for QXGuard.
+#
+# This is a minimal example showing how qnx_deadline_guard is packed
+# into a bootable QNX image. It is NOT a complete boot image — use it
+# as the starting point inside your own QNX SDP 8.0 system buildfile
+# (see the QNX SDP 8.0 Quick Start Guide), or copy the binary to a
+# running QNX target and run it directly.
+#
+# Build (after sourcing qnxsdp-env.sh):
+#   mkifs -v qnx/buildfile qnx/buildfile qnx-guard.ifs
+# Boot the image in QEMU (aarch64) or on a Raspberry Pi 5, then:
+#   qnx_deadline_guard --tasks 3 --period-ms 20 --duration-s 30 \
+#       --log /tmp/deadline_log.jsonl
+# Copy /tmp/deadline_log.jsonl back to the host and run:
+#   python3 host/qxguard.py analyze /tmp/deadline_log.jsonl \
+#       --html report.html
+
+[search=$(QNX_TARGET)/x86_64/lib:$(QNX_TARGET)/x86_64/usr/lib]
+[virtual=aarch64le,binary]
+[+script] .script = {
+    # Start the standard QNX services the guard needs.
+    # (Keep your board's own startup lines here; this snippet only
+    # adds the QXGuard binary and its startup command.)
+    qnx_deadline_guard --tasks 3 --period-ms 20 --duration-s 60 \
+        --log /tmp/deadline_log.jsonl &
+    [+session] ksh &
+}
+
+# The QXGuard target binary (built with target/Makefile.qnx).
+# mkifs picks it up from the current directory / search path:
+qnx_deadline_guard
+
+[type=link] /tmp = /dev/shmem
+[type=link] /usr/lib/ldqnx.so.2 = /proc/boot/libc.so.4
