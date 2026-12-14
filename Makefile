@@ -43,7 +43,7 @@ host-demo: host
 
 test: host
 	python3 -m unittest discover -s tests -v
-	./tests/test_guard.sh
+	sh ./tests/test_guard.sh
 
 check-qnx:
 	python3 host/qxguard.py check-qnx || true
