@@ -19,22 +19,23 @@ min-width:8em;text-align:center}
 Platform: <code>posix-host</code> &nbsp;·&nbsp;
 QNX target: 8.0 &nbsp;·&nbsp; qxguard 1.0.0</p>
 <p class="pass">PASS — all thresholds met</p><p class="meta">Gate: miss rate &le; 5.00% and p99 start latency &le; 60000 µs (exit code 0 = pass, 1 = fail).</p>
-<div class="cards"><div class="card"><div class="num">593</div><div class="label">periods measured</div></div><div class="card"><div class="num">22</div><div class="label">deadline misses caught</div></div><div class="card"><div class="num">3.71%</div><div class="label">miss rate</div></div><div class="card"><div class="num">2887 µs</div><div class="label">p99 start latency</div></div><div class="card"><div class="num">2</div><div class="label">watchdog trips</div></div></div>
-<p>Watchdog trips: 2 (silent-task safe-state triggers).</p>
+<div class="cards"><div class="card"><div class="num">595</div><div class="label">periods measured</div></div><div class="card"><div class="num">24</div><div class="label">deadline misses caught</div></div><div class="card"><div class="num">4.03%</div><div class="label">miss rate</div></div><div class="card"><div class="num">1877 µs</div><div class="label">p99 start latency</div></div><div class="card"><div class="num">1</div><div class="label">watchdog trips</div></div></div>
+<p>Watchdog trips: 1 (silent-task safe-state triggers).</p>
+<h2>Response-time histogram</h2><svg viewBox="0 0 920 330" width="100%" role="img" aria-label="Response-time histogram, deadline 10,000 microseconds"><title>Response-time histogram (start latency + execution), deadline 10,000 µs</title><line x1="58" y1="272.0" x2="812" y2="272.0" stroke="#ccc" stroke-width="1"/><text x="52" y="276.0" text-anchor="end" font-size="12" fill="#444">0</text><line x1="58" y1="153.2" x2="812" y2="153.2" stroke="#ccc" stroke-width="1"/><text x="52" y="157.2" text-anchor="end" font-size="12" fill="#444">282</text><line x1="58" y1="34.0" x2="812" y2="34.0" stroke="#ccc" stroke-width="1"/><text x="52" y="38.0" text-anchor="end" font-size="12" fill="#444">565</text><rect x="58.5" y="272.0" width="82.8" height="0.0" fill="#2e6fb7"><title>0–2,000 µs: 0 periods</title></rect><rect x="142.3" y="272.0" width="82.8" height="0.0" fill="#2e6fb7"><title>2,000–4,000 µs: 0 periods</title></rect><rect x="226.1" y="34.0" width="82.8" height="238.0" fill="#2e6fb7"><title>4,000–6,000 µs: 565 periods</title></rect><text x="267.4" y="30.0" text-anchor="middle" font-size="11" fill="#333">565</text><rect x="309.8" y="269.9" width="82.8" height="2.1" fill="#2e6fb7"><title>6,000–8,000 µs: 5 periods</title></rect><text x="351.2" y="265.9" text-anchor="middle" font-size="11" fill="#333">5</text><rect x="393.6" y="271.6" width="82.8" height="0.4" fill="#2e6fb7"><title>8,000–10,000 µs: 1 periods</title></rect><text x="435.0" y="267.6" text-anchor="middle" font-size="11" fill="#333">1</text><rect x="477.4" y="272.0" width="82.8" height="0.0" fill="#b00020"><title>10,000–12,000 µs: 0 periods</title></rect><rect x="561.2" y="272.0" width="82.8" height="0.0" fill="#b00020"><title>12,000–14,000 µs: 0 periods</title></rect><rect x="644.9" y="272.0" width="82.8" height="0.0" fill="#b00020"><title>14,000–16,000 µs: 0 periods</title></rect><rect x="728.7" y="262.3" width="82.8" height="9.7" fill="#b00020"><title>16,000–18,000 µs: 23 periods</title></rect><text x="770.1" y="258.3" text-anchor="middle" font-size="11" fill="#333">23</text><line x1="476.9" y1="26" x2="476.9" y2="272" stroke="#b00020" stroke-width="2" stroke-dasharray="6 4"/><text x="482.9" y="20" text-anchor="start" font-size="13" font-weight="700" fill="#b00020">deadline 10,000 µs</text><rect x="838" y="271.6" width="44" height="0.4" fill="#b00020" opacity="0.55"><title>&ge;18,000 µs: 1 periods (off-axis)</title></rect><text x="860" y="267.6" text-anchor="middle" font-size="11" fill="#333">1</text><text x="860" y="290" text-anchor="middle" font-size="12" fill="#444">&ge;18,000</text><text x="58.0" y="290" text-anchor="middle" font-size="12" fill="#444">0</text><text x="141.8" y="290" text-anchor="middle" font-size="12" fill="#444">2,000</text><text x="225.6" y="290" text-anchor="middle" font-size="12" fill="#444">4,000</text><text x="309.3" y="290" text-anchor="middle" font-size="12" fill="#444">6,000</text><text x="393.1" y="290" text-anchor="middle" font-size="12" fill="#444">8,000</text><text x="476.9" y="290" text-anchor="middle" font-size="12" fill="#444">10,000</text><text x="560.7" y="290" text-anchor="middle" font-size="12" fill="#444">12,000</text><text x="644.4" y="290" text-anchor="middle" font-size="12" fill="#444">14,000</text><text x="728.2" y="290" text-anchor="middle" font-size="12" fill="#444">16,000</text><text x="812" y="290" text-anchor="middle" font-size="12" fill="#444">18,000</text><text x="435" y="314" text-anchor="middle" font-size="13" fill="#333">response time = start latency + execution (µs)</text><text x="16" y="153" text-anchor="middle" font-size="13" fill="#333" transform="rotate(-90 16 153)">periods</text></svg><p>Each bar counts periods by response time (start latency + execution), in 2,000 µs bins. The dashed red line is the deadline (10,000 µs): periods left of it finished on time, periods right of it missed — 24 of 595 here. The pale bar at the right counts 1 period(s) at or beyond 18,000 µs, kept off-axis so one stall cannot squash the rest of the chart; they are included in every statistic in this report.</p>
 <table><thead><tr><th>task</th><th>periods</th><th>misses</th>
 <th>miss rate</th><th>lat p50 µs</th><th>lat p95 µs</th>
 <th>lat p99 µs</th><th>lat max µs</th><th>exec p95 µs</th>
 <th>exec max µs</th><th>injected overruns</th></tr></thead><tbody>
-<tr><td>0</td><td>195</td><td>8</td><td>4.10%</td><td>74</td><td>143</td><td>961</td><td>3204</td><td>6319</td><td>204072</td><td>7</td></tr><tr><td>1</td><td>199</td><td>7</td><td>3.52%</td><td>75</td><td>613</td><td>3857</td><td>5442</td><td>5001</td><td>16000</td><td>7</td></tr><tr><td>2</td><td>199</td><td>7</td><td>3.52%</td><td>75</td><td>1270</td><td>3277</td><td>4251</td><td>4225</td><td>16000</td><td>7</td></tr>
-<tr><td><b>overall</b></td><td>593</td>
-<td>22</td><td>3.71%</td>
-<td>75</td>
-<td>450</td>
-<td>2887</td>
-<td>5442</td>
-<td>5001</td>
-<td>204072</td>
-<td>21</td></tr>
+<tr><td>0</td><td>195</td><td>8</td><td>4.10%</td><td>76</td><td>127</td><td>381</td><td>1561</td><td>4693</td><td>204089</td><td>7</td></tr><tr><td>1</td><td>200</td><td>8</td><td>4.00%</td><td>92</td><td>1155</td><td>2193</td><td>2755</td><td>4037</td><td>16000</td><td>8</td></tr><tr><td>2</td><td>200</td><td>8</td><td>4.00%</td><td>81</td><td>126</td><td>1877</td><td>3828</td><td>5097</td><td>16000</td><td>8</td></tr>
+<tr><td><b>overall</b></td><td>595</td>
+<td>24</td><td>4.03%</td>
+<td>81</td>
+<td>698</td>
+<td>1877</td>
+<td>3828</td>
+<td>4645</td>
+<td>204089</td>
+<td>23</td></tr>
 </tbody></table>
 <p>Start latency = actual wake time vs. scheduled release.
 A period counts as missed when latency + execution exceeds its

@@ -86,6 +86,61 @@ class TestParseLog(unittest.TestCase):
                 qxguard.parse_log(str(p))
 
 
+class TestHistogram(unittest.TestCase):
+    def test_bins_plus_overflow_cover_every_period(self):
+        # Normal 4 ms, injected-overrun 16 ms, one 204 ms stall,
+        # against a 10 ms deadline (the host-demo shape).
+        values = [4000] * 500 + [16000] * 24 + [204000]
+        hist = qxguard.histogram(values, deadline_us=10000)
+        total = sum(b["count"] for b in hist["bins"]) \
+            + hist["overflow_count"]
+        self.assertEqual(total, len(values))
+        # The overrun cluster stays on-axis; only the stall is
+        # overflow, so the chart cannot hide the misses it exists
+        # to show.
+        self.assertEqual(hist["overflow_count"], 1)
+        self.assertGreater(hist["axis_max_us"], 16000)
+        self.assertEqual(hist["beyond_deadline"], 25)
+        self.assertEqual(hist["deadline_us"], 10000)
+        # Bins are contiguous and start at zero.
+        self.assertEqual(hist["bins"][0]["lo_us"], 0)
+        for prev, cur in zip(hist["bins"], hist["bins"][1:]):
+            self.assertEqual(prev["hi_us"], cur["lo_us"])
+            self.assertEqual(cur["hi_us"] - cur["lo_us"],
+                             hist["bin_width_us"])
+
+    def test_all_inside_deadline_still_shows_deadline(self):
+        hist = qxguard.histogram([2100] * 100, deadline_us=20000)
+        self.assertEqual(hist["beyond_deadline"], 0)
+        self.assertEqual(hist["overflow_count"], 0)
+        # Axis reaches past the deadline so the reference line and
+        # the safety margin are both visible.
+        self.assertGreater(hist["axis_max_us"], 20000)
+
+    def test_empty_and_single_value(self):
+        self.assertEqual(qxguard.histogram([], 10000)["bins"], [])
+        hist = qxguard.histogram([500], deadline_us=10000)
+        self.assertEqual(
+            sum(b["count"] for b in hist["bins"])
+            + hist["overflow_count"], 1)
+
+    def test_stats_carry_histogram_per_task_and_overall(self):
+        recs = [period(0, i, lat=100, exe=4000, deadline=10000)
+                for i in range(10)]
+        recs += [period(1, i, lat=100, exe=16000, deadline=10000,
+                        missed=True) for i in range(2)]
+        stats = qxguard.task_stats(recs)
+        for key in (0, 1, "overall"):
+            hist = stats[key]["histogram"]
+            self.assertEqual(hist["metric"], "response_us")
+            self.assertEqual(
+                sum(b["count"] for b in hist["bins"])
+                + hist["overflow_count"], stats[key]["periods"])
+        self.assertEqual(stats["overall"]["histogram"]
+                         ["beyond_deadline"], 2)
+        self.assertEqual(stats["overall"]["response_us"]["max"], 16100)
+
+
 class TestVerdict(unittest.TestCase):
     def test_pass_and_fail(self):
         stats = {"overall": {"miss_rate": 0.0,
@@ -142,14 +197,32 @@ class TestCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             log = str(Path(td) / "sim.jsonl")
             out = str(Path(td) / "report.html")
+            stats_json = str(Path(td) / "stats.json")
             self.run_qxguard("simulate", "--out", log)
             r = self.run_qxguard("analyze", log, "--html", out,
+                                 "--json", stats_json,
                                  "--max-miss-rate", "1.0",
                                  "--max-p99-latency-us", "100000")
             self.assertEqual(r.returncode, 0, r.stderr)
             text = Path(out).read_text(encoding="utf-8")
             self.assertIn("QXGuard", text)
             self.assertIn("overall", text)
+            # Histogram: pure SVG, deadline reference line labelled,
+            # and still no JavaScript anywhere in the report.
+            self.assertIn("<svg", text)
+            self.assertIn("Response-time histogram", text)
+            self.assertIn("deadline 20,000 µs", text)
+            self.assertIn("dashed red line is the deadline", text)
+            self.assertNotIn("<script", text)
+            # Stats JSON carries the same histogram data.
+            payload = json.loads(
+                Path(stats_json).read_text(encoding="utf-8"))
+            hist = payload["stats"]["overall"]["histogram"]
+            self.assertEqual(hist["deadline_us"], 20000)
+            self.assertEqual(
+                sum(b["count"] for b in hist["bins"])
+                + hist["overflow_count"],
+                payload["stats"]["overall"]["periods"])
 
 
 if __name__ == "__main__":

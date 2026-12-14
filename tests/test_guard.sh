@@ -24,5 +24,31 @@ grep -q '"event":"watchdog"' "$LOG" || { echo "smoke FAILED: no watchdog trip"; 
 MISSES=$(python3 -c "import json;print(sum(1 for l in open('$LOG') if json.loads(l).get('missed')))")
 echo "smoke: fault-injection misses=$MISSES"
 [ "$MISSES" -ge 5 ] || { echo "smoke FAILED: injected overruns not caught"; exit 1; }
+# No safe-state command was configured above, so none may be logged.
+if grep -q '"event":"safe_state_cmd"' "$LOG"; then
+    echo "smoke FAILED: safe_state_cmd logged without --safe-state-cmd"; exit 1
+fi
+# Safe-state hook: a stall must trip the watchdog AND run the
+# operator command exactly through system(); the marker file proves
+# execution, the log event proves the exit status was recorded
+# (exit 3 on purpose, so a hardcoded 0 would be caught).
+./qnx_deadline_guard --help 2>&1 | grep -q -- "--safe-state-cmd" || {
+    echo "smoke FAILED: --safe-state-cmd missing from --help"; exit 1; }
+MARKER=$(mktemp /tmp/qxguard-safe-state-XXXXXX)
+rm -f "$MARKER"
+./qnx_deadline_guard --tasks 1 --period-ms 50 --deadline-ms 10 \
+    --duration-s 3 --work-us 1000 --overrun-every 0 \
+    --stall-task 0 --stall-period 21 --stall-ms 200 \
+    --safe-state-cmd "touch $MARKER; exit 3" \
+    --log "$LOG" > /tmp/qxguard-smoke.out
+grep -q '"event":"watchdog"' "$LOG" || { echo "smoke FAILED: no watchdog trip (safe-state run)"; exit 1; }
+[ -f "$MARKER" ] || { echo "smoke FAILED: safe-state command did not run"; exit 1; }
+grep -q '"event":"safe_state_cmd","task":0,"result":"exited","exit_status":3' "$LOG" || {
+    echo "smoke FAILED: safe_state_cmd exit status not logged"; exit 1; }
+# The command text itself must never land in the log.
+if grep -q "touch $MARKER" "$LOG"; then
+    echo "smoke FAILED: safe-state command text leaked into log"; exit 1
+fi
+echo "smoke: safe-state hook OK"
+rm -f "$LOG" "$MARKER" /tmp/qxguard-smoke.out
 echo "smoke: OK"
-rm -f "$LOG" /tmp/qxguard-smoke.out

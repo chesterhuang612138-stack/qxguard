@@ -13,7 +13,13 @@
  * A watchdog thread watches every task's heartbeat: if a task goes silent
  * for more than 2x its period it emits a WATCHDOG event (the "safe state"
  * trigger point — in a real robot/medical device this is where you would
- * engage brakes, hold last-safe-output, or raise an alarm).
+ * engage brakes, hold last-safe-output, or raise an alarm). With
+ * `--safe-state-cmd CMD` the watchdog also runs CMD (via system(), i.e.
+ * /bin/sh -c) once per trip and logs its exit status, so the safe-state
+ * action is real and auditable instead of a comment: e.g.
+ * --safe-state-cmd 'touch /tmp/safe-state' or a script that stops a motor
+ * controller. The command is operator-supplied on the command line only;
+ * nothing in the log or from the network can influence it.
  * Every period is appended as one JSON line to `--log`, which the host
  * tool (host/qxguard.py) turns into jitter statistics and an HTML report.
  *
@@ -26,10 +32,16 @@
  *   work, and the log shows the higher jitter honestly.)
  * - High-resolution timestamps come from ClockCycles() on QNX
  *   (sys/neutrino.h), converted with SYSPAGE_ENTRY(qtime)->cycles_per_sec.
- * - The watchdog is a portable monitor thread over a shared heartbeat
- *   table, so it behaves identically on QNX and on the host. The native
- *   QNX form of the same design (pulse timer on a channel) is documented
- *   in qnx/README_QNX.md; it is not what this binary runs.
+ * - The watchdog check itself is shared code over a heartbeat table.
+ *   What wakes it differs: on QNX a pulse timer on a channel
+ *   (ChannelCreate + timer_create with SIGEV_PULSE + MsgReceive — the
+ *   idiomatic Neutrino pattern, no signal handler, priority carried by
+ *   the pulse), on POSIX hosts a plain nanosleep loop. If pulse setup
+ *   fails on QNX the watchdog falls back to the portable loop rather
+ *   than dying. Honest status: the pulse path is written against the
+ *   QNX 8.0 documentation and syntax-checked, but has NOT been run on
+ *   QNX hardware or under the SDP in this environment — see
+ *   qnx/README_QNX.md.
  * - A QNX buildfile (qnx/buildfile) and qcc makefile
  *   (target/Makefile.qnx) are provided so the same source builds for
  *   a QNX 8.0 target (QEMU or Raspberry Pi 5).
@@ -44,6 +56,7 @@
  *   qnx_deadline_guard [--tasks N] [--period-ms M] [--deadline-ms M]
  *                      [--duration-s S] [--work-us U]
  *                      [--overrun-every K] [--log FILE] [--fifo]
+ *                      [--safe-state-cmd CMD]
  *                      [--stall-task N --stall-period P --stall-ms M]
  * The stall options simulate one hung task (it sleeps instead of
  * completing a period) so the watchdog trip can be demonstrated on
@@ -66,6 +79,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -93,6 +107,7 @@ typedef struct {
     long stall_period;    /* period number at which it stalls */
     long stall_ms;        /* how long the stall lasts */
     const char *log_path; /* JSONL log file */
+    const char *safe_state_cmd; /* run via system() on watchdog trip */
 } config_t;
 
 static config_t g_cfg = {
@@ -100,6 +115,7 @@ static config_t g_cfg = {
     .work_us = 2000, .overrun_every = 25, .use_fifo = 0,
     .stall_task = -1, .stall_period = 0, .stall_ms = 0,
     .log_path = "deadline_log.jsonl",
+    .safe_state_cmd = NULL,
 };
 
 /* ------------------------------------------------------------------ */
@@ -273,44 +289,203 @@ static void *worker_main(void *arg)
 }
 
 /* ------------------------------------------------------------------ */
-/* Watchdog thread                                                     */
+/* Watchdog                                                            */
 /*                                                                     */
-/* On QNX this would normally be driven by a pulse timer on a         */
-/* channel (see qnx/README_QNX.md for the native variant); the        */
-/* heartbeat-table design is identical, so the portable monitor      */
-/* below runs on both QNX and the host and emits the same events.     */
+/* watchdog_check_once() is the shared logic: any task silent for     */
+/* more than 2x its period trips the safe state. Two drivers wake    */
+/* it once per period:                                                */
+/*   - QNX: a pulse timer on a channel (the native Neutrino design;  */
+/*     see watchdog_main_qnx_pulse below),                            */
+/*   - POSIX host (and QNX fallback if pulse setup fails): a plain    */
+/*     nanosleep loop.                                                */
+/* Both emit identical log events, so the host demo exercises the     */
+/* same trip / safe-state code the QNX build runs.                    */
 /* ------------------------------------------------------------------ */
+
+/* Run the operator's safe-state command once and log the outcome.
+ * The command text itself is deliberately not written to the log:
+ * it may contain paths or tokens, and embedding it would need JSON
+ * escaping for zero analytical value — the exit status is the audit
+ * trail. Runs synchronously in the watchdog thread, so the command
+ * must be short (or background itself with '&'); a hung command
+ * delays the next watchdog check, which is why the heartbeat is
+ * re-armed again after it returns. */
+static void run_safe_state_cmd(int task)
+{
+    fprintf(stderr,
+            "watchdog: task %d silent — running safe-state command\n",
+            task);
+    int status = system(g_cfg.safe_state_cmd);
+    char buf[256];
+    if (status == -1) {
+        snprintf(buf, sizeof buf,
+                 "{\"event\":\"safe_state_cmd\",\"task\":%d,"
+                 "\"result\":\"error\",\"errno\":%d}",
+                 task, errno);
+    } else if (WIFEXITED(status)) {
+        snprintf(buf, sizeof buf,
+                 "{\"event\":\"safe_state_cmd\",\"task\":%d,"
+                 "\"result\":\"exited\",\"exit_status\":%d}",
+                 task, WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        snprintf(buf, sizeof buf,
+                 "{\"event\":\"safe_state_cmd\",\"task\":%d,"
+                 "\"result\":\"signaled\",\"signal\":%d}",
+                 task, WTERMSIG(status));
+    } else {
+        snprintf(buf, sizeof buf,
+                 "{\"event\":\"safe_state_cmd\",\"task\":%d,"
+                 "\"result\":\"unknown\",\"raw_status\":%d}",
+                 task, status);
+    }
+    log_line(buf);
+}
+
+static void watchdog_check_once(void)
+{
+    const int64_t timeout_ns = (int64_t)g_cfg.period_ms * 2 * 1000000LL;
+    int64_t now = now_ns();
+    for (int i = 0; i < g_cfg.tasks; i++) {
+        int64_t hb = atomic_load(&g_state[i].last_heartbeat_ns);
+        if (hb == 0)
+            continue; /* task has not run yet */
+        if (now - hb > timeout_ns) {
+            /* One event per silence window; re-arm by pretending
+             * we just saw a heartbeat, so the counter and the
+             * logged events agree. Re-arm before running the
+             * safe-state command so a slow command cannot cause
+             * an immediate re-trip for the same silence. */
+            char buf[256];
+            snprintf(buf, sizeof buf,
+                     "{\"event\":\"watchdog\",\"task\":%d,"
+                     "\"silent_us\":%ld,"
+                     "\"action\":\"safe-state-triggered\","
+                     "\"safe_state_cmd\":%s}",
+                     i, (long)((now - hb) / 1000),
+                     g_cfg.safe_state_cmd ? "true" : "false");
+            log_line(buf);
+            atomic_fetch_add(&g_state[i].watchdog_trips, 1);
+            atomic_store(&g_state[i].last_heartbeat_ns, now);
+            if (g_cfg.safe_state_cmd) {
+                run_safe_state_cmd(i);
+                atomic_store(&g_state[i].last_heartbeat_ns, now_ns());
+            }
+        }
+    }
+}
+
+#ifdef __QNX__
+/*
+ * Native QNX watchdog driver: pulse timer on a channel.
+ *
+ * This is the idiomatic Neutrino pattern instead of a signal
+ * handler or a sleep loop: ChannelCreate() makes a channel,
+ * ConnectAttach() gives a connection to it, timer_create() with a
+ * SIGEV_PULSE event delivers a pulse to that connection every
+ * period, and MsgReceive() blocks the watchdog thread until a
+ * pulse arrives (rcvid == 0 distinguishes a pulse from a client
+ * message). The pulse carries the sender's priority, so the
+ * watchdog wakes at a deterministic real-time priority rather than
+ * whenever a nanosleep happens to be rescheduled.
+ *
+ * Honest status: written against the QNX 8.0 Neutrino library
+ * reference (timer_create / SIGEV_PULSE_INIT examples) and
+ * syntax-checked with stub headers on the host, but NOT compiled
+ * with qcc or run on QNX hardware in this environment. Any setup
+ * failure returns -1 and the caller falls back to the portable
+ * loop, so a pulse problem degrades the watchdog instead of
+ * removing it.
+ *
+ * Returns 0 after running until g_stop, -1 if setup failed.
+ */
+#define QXGUARD_PULSE_WATCHDOG _PULSE_CODE_MINAVAIL
+
+static int watchdog_main_qnx_pulse(void)
+{
+    int chid = ChannelCreate(0);
+    if (chid == -1) {
+        fprintf(stderr, "warning: ChannelCreate failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        fprintf(stderr, "warning: ConnectAttach failed: %s\n",
+                strerror(errno));
+        ChannelDestroy(chid);
+        return -1;
+    }
+
+    struct sigevent event;
+    SIGEV_PULSE_INIT(&event, coid, SIGEV_PULSE_PRIO_INHERIT,
+                     QXGUARD_PULSE_WATCHDOG, 0);
+    timer_t timer_id;
+    if (timer_create(CLOCK_MONOTONIC, &event, &timer_id) == -1) {
+        fprintf(stderr, "warning: timer_create failed: %s\n",
+                strerror(errno));
+        ConnectDetach(coid);
+        ChannelDestroy(chid);
+        return -1;
+    }
+
+    struct itimerspec itime;
+    itime.it_value.tv_sec = (time_t)(g_cfg.period_ms / 1000);
+    itime.it_value.tv_nsec = (long)(g_cfg.period_ms % 1000) * 1000000L;
+    itime.it_interval = itime.it_value;
+    if (timer_settime(timer_id, 0, &itime, NULL) == -1) {
+        fprintf(stderr, "warning: timer_settime failed: %s\n",
+                strerror(errno));
+        timer_delete(timer_id);
+        ConnectDetach(coid);
+        ChannelDestroy(chid);
+        return -1;
+    }
+
+    printf("watchdog: QNX pulse timer on channel %d, period %ld ms\n",
+           chid, g_cfg.period_ms);
+    while (!atomic_load(&g_stop)) {
+        struct _pulse pulse = { 0 };
+        int rcvid = MsgReceive(chid, &pulse, sizeof pulse, NULL);
+        if (rcvid == -1) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "warning: MsgReceive failed: %s\n",
+                    strerror(errno));
+            break;
+        }
+        if (rcvid == 0 && pulse.code == QXGUARD_PULSE_WATCHDOG)
+            watchdog_check_once();
+        /* rcvid > 0 would be a client message; this channel only
+         * ever receives our own timer pulses, so anything else is
+         * ignored rather than replied to. The periodic pulse also
+         * bounds shutdown latency: g_stop is re-checked at least
+         * once per period. */
+    }
+
+    timer_delete(timer_id);
+    ConnectDetach(coid);
+    ChannelDestroy(chid);
+    return 0;
+}
+#endif /* __QNX__ */
 
 static void *watchdog_main(void *arg)
 {
     (void)arg;
-    const int64_t timeout_ns = (int64_t)g_cfg.period_ms * 2 * 1000000LL;
+#ifdef __QNX__
+    if (watchdog_main_qnx_pulse() == 0)
+        return NULL;
+    fprintf(stderr,
+            "warning: QNX pulse watchdog unavailable; falling back "
+            "to the portable monitor loop\n");
+#endif
     while (!atomic_load(&g_stop)) {
         struct timespec ts = {
             .tv_sec = (time_t)(g_cfg.period_ms / 1000),
             .tv_nsec = (long)(g_cfg.period_ms % 1000) * 1000000L,
         };
         nanosleep(&ts, NULL);
-        int64_t now = now_ns();
-        for (int i = 0; i < g_cfg.tasks; i++) {
-            int64_t hb = atomic_load(&g_state[i].last_heartbeat_ns);
-            if (hb == 0)
-                continue; /* task has not run yet */
-            if (now - hb > timeout_ns) {
-                /* One event per silence window; re-arm by pretending
-                 * we just saw a heartbeat, so the counter and the
-                 * logged events agree. */
-                char buf[256];
-                snprintf(buf, sizeof buf,
-                         "{\"event\":\"watchdog\",\"task\":%d,"
-                         "\"silent_us\":%ld,"
-                         "\"action\":\"safe-state-triggered\"}",
-                         i, (long)((now - hb) / 1000));
-                log_line(buf);
-                atomic_fetch_add(&g_state[i].watchdog_trips, 1);
-                atomic_store(&g_state[i].last_heartbeat_ns, now);
-            }
-        }
+        watchdog_check_once();
     }
     return NULL;
 }
@@ -332,6 +507,13 @@ static void usage(const char *prog)
             "  --overrun-every K  every Kth period does 4x work (default 25, 0=off)\n"
             "  --log FILE         JSONL log path (default deadline_log.jsonl)\n"
             "  --fifo             request SCHED_FIFO real-time scheduling\n"
+            "  --safe-state-cmd CMD\n"
+            "                     command run via /bin/sh -c (system()) once\n"
+            "                     per watchdog trip; exit status is logged as\n"
+            "                     a safe_state_cmd event. Keep it short or\n"
+            "                     background it with '&' — it runs in the\n"
+            "                     watchdog thread. Example:\n"
+            "                     --safe-state-cmd 'touch /tmp/safe-state'\n"
             "  --stall-task N     task that stalls once (watchdog demo)\n"
             "  --stall-period P   period at which it stalls\n"
             "  --stall-ms M       stall length in ms\n"
@@ -348,6 +530,7 @@ static const struct option k_opts[] = {
     { "overrun-every", required_argument, NULL, 'o' },
     { "log", required_argument, NULL, 'l' },
     { "fifo", no_argument, NULL, 'f' },
+    { "safe-state-cmd", required_argument, NULL, 'C' },
     { "stall-task", required_argument, NULL, 'T' },
     { "stall-period", required_argument, NULL, 'P' },
     { "stall-ms", required_argument, NULL, 'S' },
@@ -377,12 +560,13 @@ static void on_signal(int sig)
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt_long(argc, argv, "t:p:d:s:w:o:l:fT:P:S:h",
+    while ((opt = getopt_long(argc, argv, "t:p:d:s:w:o:l:fC:T:P:S:h",
                               k_opts, NULL)) != -1) {
         long value;
         switch (opt) {
         case 'l': g_cfg.log_path = optarg; break;
         case 'f': g_cfg.use_fifo = 1; break;
+        case 'C': g_cfg.safe_state_cmd = optarg; break;
         case 'h': usage(argv[0]); return 0;
         case 't': case 'p': case 'd': case 's': case 'w': case 'o':
         case 'T': case 'P': case 'S':
@@ -416,7 +600,8 @@ int main(int argc, char **argv)
         g_cfg.stall_period < 0 || g_cfg.stall_ms < 0 ||
         g_cfg.stall_ms > 60000 ||
         (g_cfg.stall_ms > 0 &&
-         (g_cfg.stall_task < 0 || g_cfg.stall_period < 1))) {
+         (g_cfg.stall_task < 0 || g_cfg.stall_period < 1)) ||
+        (g_cfg.safe_state_cmd && g_cfg.safe_state_cmd[0] == '\0')) {
         fprintf(stderr, "error: invalid arguments\n");
         usage(argv[0]);
         return 2;
@@ -465,23 +650,28 @@ int main(int argc, char **argv)
     }
 
     printf("tasks=%d period=%ld ms deadline=%ld ms duration=%ld s "
-           "work=%ld us overrun-every=%ld log=%s\n",
+           "work=%ld us overrun-every=%ld log=%s safe-state-cmd=%s\n",
            g_cfg.tasks, g_cfg.period_ms, g_cfg.deadline_ms, g_cfg.duration_s,
-           g_cfg.work_us, g_cfg.overrun_every, g_cfg.log_path);
+           g_cfg.work_us, g_cfg.overrun_every, g_cfg.log_path,
+           g_cfg.safe_state_cmd ? "set" : "none");
 
-    /* Header line so the log is self-describing for the host tool. */
+    /* Header line so the log is self-describing for the host tool.
+     * Only whether a safe-state command is configured is recorded,
+     * never the command text itself. */
     {
         char buf[512];
         snprintf(buf, sizeof buf,
                  "{\"event\":\"start\",\"version\":\"%s\",\"tasks\":%d,"
                  "\"period_ms\":%ld,\"deadline_ms\":%ld,\"work_us\":%ld,"
+                 "\"safe_state_cmd\":%s,"
 #ifdef __QNX__
                  "\"platform\":\"qnx8.0\"}",
 #else
                  "\"platform\":\"posix-host\"}",
 #endif
                  VERSION, g_cfg.tasks, g_cfg.period_ms, g_cfg.deadline_ms,
-                 g_cfg.work_us);
+                 g_cfg.work_us,
+                 g_cfg.safe_state_cmd ? "true" : "false");
         log_line(buf);
     }
 

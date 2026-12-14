@@ -16,7 +16,9 @@ Reads the JSONL log produced by the QNX target program
     gate a CI pipeline that builds for QNX;
   * renders a self-contained HTML report (no JavaScript, no external
     assets) that can be attached to a Devpost submission or opened
-    directly by a judge;
+    directly by a judge, including a pure-SVG response-time histogram
+    (start latency + execution) with the deadline drawn as a
+    reference line — bars to its right are deadline misses;
   * `simulate` generates a synthetic log (useful for testing this tool
     and for CI without running the target binary);
   * `check-qnx` verifies the local QNX SDP 8.0 toolchain setup
@@ -121,63 +123,119 @@ def percentile(sorted_values, pct):
     return sorted_values[max(0, min(rank, len(sorted_values)) - 1)]
 
 
+def _nice_bin_width(raw):
+    """Round a bin width up to 1/2/5 x 10^n so axis labels stay readable."""
+    if raw <= 1:
+        return 1
+    magnitude = 10 ** math.floor(math.log10(raw))
+    for step in (1, 2, 5, 10):
+        if raw <= step * magnitude:
+            return step * magnitude
+    return 10 * magnitude  # unreachable; keeps linters honest
+
+
+def histogram(values, deadline_us, target_bins=16):
+    """Response-time histogram with the deadline inside the axis.
+
+    `values` are response times (start_latency_us + exec_us) — the
+    quantity the deadline actually constrains, so a reference line at
+    `deadline_us` splits on-time periods (left) from misses (right).
+
+    The axis extends to cover the deadline and the p99 response, but
+    not the single worst outlier: a one-shot stall (e.g. 200 ms
+    against a 10 ms deadline) would otherwise squash every normal
+    bar into the first pixel. Values at or beyond the axis end land
+    in `overflow_count` instead, so bins + overflow always sum to
+    the number of periods and nothing is silently dropped.
+    """
+    if not values:
+        return {"metric": "response_us",
+                "definition": "start_latency_us + exec_us",
+                "deadline_us": deadline_us, "bin_width_us": 1,
+                "axis_max_us": 0, "overflow_count": 0,
+                "beyond_deadline": 0, "bins": []}
+    ordered = sorted(values)
+    # 1.1x so the deadline line is not glued to the right edge when
+    # every response is comfortably inside it (the margin is the
+    # point of the picture in that case).
+    target_max = max(deadline_us * 1.1, percentile(ordered, 99), 1)
+    width = _nice_bin_width(target_max / target_bins)
+    n_bins = max(1, math.ceil(target_max / width))
+    # Keep the p99 value itself on-axis: when it lands exactly on
+    # the axis end (e.g. a tidy 16,000 µs overrun cluster) it would
+    # otherwise fall into overflow with the true outliers.
+    while n_bins * width <= percentile(ordered, 99):
+        n_bins += 1
+    axis_max = n_bins * width
+    counts = [0] * n_bins
+    overflow = 0
+    for value in values:
+        if value >= axis_max:
+            overflow += 1
+        else:
+            counts[int(value // width)] += 1
+    return {
+        "metric": "response_us",
+        "definition": "start_latency_us + exec_us",
+        "deadline_us": deadline_us,
+        "bin_width_us": width,
+        "axis_max_us": axis_max,
+        "overflow_count": overflow,
+        "beyond_deadline": sum(1 for v in values if v > deadline_us),
+        "bins": [{"lo_us": i * width, "hi_us": (i + 1) * width,
+                  "count": counts[i]} for i in range(n_bins)],
+    }
+
+
+def _stats_entry(recs):
+    lat = sorted(r["start_latency_us"] for r in recs)
+    exe = sorted(r["exec_us"] for r in recs)
+    misses = sum(1 for r in recs if r["missed"])
+    # All tasks share one deadline in the target program; if a log
+    # ever mixes deadlines, the largest is the reference line and
+    # per-period `missed` flags remain the source of truth.
+    deadline_us = max(r["deadline_us"] for r in recs)
+    resp = sorted(r["start_latency_us"] + r["exec_us"] for r in recs)
+    return {
+        "periods": len(recs),
+        "misses": misses,
+        "miss_rate": misses / len(recs),
+        "deadline_us": deadline_us,
+        "latency_us": {
+            "p50": percentile(lat, 50),
+            "p95": percentile(lat, 95),
+            "p99": percentile(lat, 99),
+            "max": lat[-1],
+            "mean": round(statistics.fmean(lat), 1),
+        },
+        "exec_us": {
+            "p50": percentile(exe, 50),
+            "p95": percentile(exe, 95),
+            "p99": percentile(exe, 99),
+            "max": exe[-1],
+            "mean": round(statistics.fmean(exe), 1),
+        },
+        "response_us": {
+            "p50": percentile(resp, 50),
+            "p99": percentile(resp, 99),
+            "max": resp[-1],
+        },
+        "histogram": histogram(resp, deadline_us),
+        "injected_overruns": sum(
+            1 for r in recs if r.get("injected_overrun")),
+    }
+
+
 def task_stats(periods):
     """Per-task stats dict keyed by task id, plus an 'overall' entry."""
     by_task = {}
     for rec in periods:
         by_task.setdefault(rec["task"], []).append(rec)
-    out = {}
-    for task_id in sorted(by_task):
-        recs = by_task[task_id]
-        lat = sorted(r["start_latency_us"] for r in recs)
-        exe = sorted(r["exec_us"] for r in recs)
-        misses = sum(1 for r in recs if r["missed"])
-        out[task_id] = {
-            "periods": len(recs),
-            "misses": misses,
-            "miss_rate": misses / len(recs),
-            "latency_us": {
-                "p50": percentile(lat, 50),
-                "p95": percentile(lat, 95),
-                "p99": percentile(lat, 99),
-                "max": lat[-1],
-                "mean": round(statistics.fmean(lat), 1),
-            },
-            "exec_us": {
-                "p50": percentile(exe, 50),
-                "p95": percentile(exe, 95),
-                "p99": percentile(exe, 99),
-                "max": exe[-1],
-                "mean": round(statistics.fmean(exe), 1),
-            },
-            "injected_overruns": sum(
-                1 for r in recs if r.get("injected_overrun")),
-        }
-    all_lat = sorted(r["start_latency_us"] for r in periods)
-    all_exe = sorted(r["exec_us"] for r in periods)
-    all_misses = sum(1 for r in periods if r["missed"])
-    out["overall"] = {
-        "periods": len(periods),
-        "misses": all_misses,
-        "miss_rate": all_misses / len(periods),
-        "latency_us": {
-            "p50": percentile(all_lat, 50),
-            "p95": percentile(all_lat, 95),
-            "p99": percentile(all_lat, 99),
-            "max": all_lat[-1],
-            "mean": round(statistics.fmean(all_lat), 1),
-        },
-        "exec_us": {
-            "p50": percentile(all_exe, 50),
-            "p95": percentile(all_exe, 95),
-            "p99": percentile(all_exe, 99),
-            "max": all_exe[-1],
-            "mean": round(statistics.fmean(all_exe), 1),
-        },
-        "injected_overruns": sum(
-            1 for r in periods if r.get("injected_overrun")),
-        "stalls": sum(1 for r in periods if r.get("stalled")),
-    }
+    out = {task_id: _stats_entry(by_task[task_id])
+           for task_id in sorted(by_task)}
+    out["overall"] = _stats_entry(periods)
+    out["overall"]["stalls"] = sum(
+        1 for r in periods if r.get("stalled"))
     return out
 
 
@@ -199,6 +257,121 @@ def verdict(stats, max_miss_rate, max_p99_latency_us):
 # ---------------------------------------------------------------------
 # HTML report (self-contained, no JS, no external assets)
 # ---------------------------------------------------------------------
+
+def render_histogram_svg(hist):
+    """Pure-SVG bar chart of the response-time histogram.
+
+    No JavaScript and no external assets, like the rest of the
+    report, so the file works opened straight from disk. Bars are
+    blue inside the deadline, amber for the bin the deadline falls
+    in (that bin mixes on-time and missed periods), red beyond it.
+    The overflow bar, when present, is drawn separately to the
+    right of a gap: those periods are off the axis on purpose (see
+    histogram()), not missing.
+    """
+    bins = hist["bins"]
+    if not bins:
+        return ""
+    width, height = 920, 330
+    left, right, top, bottom = 58, 812, 34, 272
+    plot_w, plot_h = right - left, bottom - top
+    axis_max = hist["axis_max_us"]
+    deadline = hist["deadline_us"]
+    overflow = hist["overflow_count"]
+    peak = max([b["count"] for b in bins] + [overflow, 1])
+
+    def x_of(us):
+        return left + plot_w * us / axis_max
+
+    def y_of(count):
+        return bottom - plot_h * count / peak
+
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
+        f'aria-label="Response-time histogram, deadline '
+        f'{deadline:,} microseconds">'
+        f"<title>Response-time histogram (start latency + execution), "
+        f"deadline {deadline:,} µs</title>"
+    ]
+    # Horizontal gridlines with count labels (0, 1/2 peak, peak).
+    for frac in (0.0, 0.5, 1.0):
+        count = round(peak * frac)
+        y = y_of(count)
+        parts.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" '
+            f'stroke="#ccc" stroke-width="1"/>'
+            f'<text x="{left - 6}" y="{y + 4:.1f}" text-anchor="end" '
+            f'font-size="12" fill="#444">{count:,}</text>')
+    # Bars. A 1px inset keeps adjacent bars visually separate.
+    for b in bins:
+        if b["hi_us"] <= deadline:
+            fill = "#2e6fb7"
+        elif b["lo_us"] >= deadline:
+            fill = "#b00020"
+        else:
+            fill = "#e08a00"
+        x0, x1 = x_of(b["lo_us"]), x_of(b["hi_us"])
+        y = y_of(b["count"])
+        parts.append(
+            f'<rect x="{x0 + 0.5:.1f}" y="{y:.1f}" '
+            f'width="{max(1.0, x1 - x0 - 1):.1f}" '
+            f'height="{bottom - y:.1f}" fill="{fill}">'
+            f'<title>{b["lo_us"]:,}–{b["hi_us"]:,} µs: '
+            f'{b["count"]:,} periods</title></rect>')
+        if b["count"]:
+            parts.append(
+                f'<text x="{(x0 + x1) / 2:.1f}" y="{y - 4:.1f}" '
+                f'text-anchor="middle" font-size="11" fill="#333">'
+                f'{b["count"]:,}</text>')
+    # Deadline reference line: the whole point of the chart. A
+    # period misses exactly when its response time crosses it.
+    dx = x_of(deadline)
+    anchor = "end" if dx > right - 150 else "start"
+    label_x = dx - 6 if anchor == "end" else dx + 6
+    parts.append(
+        f'<line x1="{dx:.1f}" y1="{top - 8}" x2="{dx:.1f}" '
+        f'y2="{bottom}" stroke="#b00020" stroke-width="2" '
+        f'stroke-dasharray="6 4"/>'
+        f'<text x="{label_x:.1f}" y="{top - 14}" '
+        f'text-anchor="{anchor}" font-size="13" font-weight="700" '
+        f'fill="#b00020">deadline {deadline:,} µs</text>')
+    # Overflow bar, separated by a gap so it cannot be read as the
+    # next bin on the axis.
+    if overflow:
+        ox, ow = right + 26, 44
+        y = y_of(overflow)
+        parts.append(
+            f'<rect x="{ox}" y="{y:.1f}" width="{ow}" '
+            f'height="{bottom - y:.1f}" fill="#b00020" opacity="0.55">'
+            f'<title>&ge;{axis_max:,} µs: {overflow:,} periods '
+            f'(off-axis)</title></rect>'
+            f'<text x="{ox + ow / 2:.0f}" y="{y - 4:.1f}" '
+            f'text-anchor="middle" font-size="11" fill="#333">'
+            f'{overflow:,}</text>'
+            f'<text x="{ox + ow / 2:.0f}" y="{bottom + 18}" '
+            f'text-anchor="middle" font-size="12" fill="#444">'
+            f'&ge;{axis_max:,}</text>')
+    # X tick labels: every bin edge that keeps labels uncrowded.
+    step = 1 if len(bins) <= 10 else 2
+    for i, b in enumerate(bins):
+        if i % step:
+            continue
+        parts.append(
+            f'<text x="{x_of(b["lo_us"]):.1f}" y="{bottom + 18}" '
+            f'text-anchor="middle" font-size="12" fill="#444">'
+            f'{b["lo_us"]:,}</text>')
+    parts.append(
+        f'<text x="{right}" y="{bottom + 18}" text-anchor="middle" '
+        f'font-size="12" fill="#444">{axis_max:,}</text>'
+        f'<text x="{(left + right) / 2:.0f}" y="{bottom + 42}" '
+        f'text-anchor="middle" font-size="13" fill="#333">'
+        f'response time = start latency + execution (µs)</text>'
+        f'<text x="16" y="{(top + bottom) / 2:.0f}" '
+        f'text-anchor="middle" font-size="13" fill="#333" '
+        f'transform="rotate(-90 16 {(top + bottom) / 2:.0f})">'
+        f'periods</text></svg>')
+    return "".join(parts)
+
 
 def render_html(header, stats, watchdogs, passed, reasons, log_name,
                 thresholds=None):
@@ -238,6 +411,31 @@ def render_html(header, stats, watchdogs, passed, reasons, log_name,
             (f"{overall['latency_us']['p99']} µs", "p99 start latency"),
             (len(watchdogs), "watchdog trips"),
         ])
+    hist = overall["histogram"]
+    overflow_note = (
+        f" The pale bar at the right counts {hist['overflow_count']} "
+        f"period(s) at or beyond {hist['axis_max_us']:,} µs, kept "
+        "off-axis so one stall cannot squash the rest of the chart; "
+        "they are included in every statistic in this report."
+        if hist["overflow_count"] else "")
+    # Only claim an amber bin when the deadline actually falls
+    # inside one; on a bin edge the split is already exact.
+    amber_note = (
+        "The amber bin is the one the deadline falls inside, so it "
+        "mixes on-time and missed periods; the table below has the "
+        "exact miss count. "
+        if any(b["lo_us"] < hist["deadline_us"] < b["hi_us"]
+               for b in hist["bins"]) else "")
+    histogram_html = (
+        "<h2>Response-time histogram</h2>"
+        + render_histogram_svg(hist)
+        + f"<p>Each bar counts periods by response time (start "
+          f"latency + execution), in {hist['bin_width_us']:,} µs bins. "
+          f"The dashed red line is the deadline "
+          f"({hist['deadline_us']:,} µs): periods left of it finished "
+          f"on time, periods right of it missed — "
+          f"{hist['beyond_deadline']} of {overall['periods']} here. "
+          f"{amber_note}{overflow_note.strip()}</p>")
     host_note = ""
     if header.get("platform") == "posix-host":
         host_note = ("<p>This log came from the Linux/macOS host build, so "
@@ -268,6 +466,7 @@ QNX target: 8.0 &nbsp;·&nbsp; qxguard {VERSION}</p>
 {verdict_html}
 <div class="cards">{cards}</div>
 {wd}
+{histogram_html}
 <table><thead><tr><th>task</th><th>periods</th><th>misses</th>
 <th>miss rate</th><th>lat p50 µs</th><th>lat p95 µs</th>
 <th>lat p99 µs</th><th>lat max µs</th><th>exec p95 µs</th>
